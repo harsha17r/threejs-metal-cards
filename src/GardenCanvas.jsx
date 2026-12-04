@@ -19,6 +19,12 @@ const CAMERA_Z = 9.28;
    normally built well before they scroll to it. */
 const INITIAL_POOL_RADIUS = 2;
 const POOL_GROW_DELAY_MS = 120;
+/* Each card build blocks the main thread for ~120 ms. Building right at the
+   reveal stretched the loader's 0.28 s fade to about a second and stuttered
+   the intro reel, so the first ring waits until both have played: the
+   loader fade (280 ms) plus the intro's delay and duration in
+   GardenStack.jsx (300 + 1240 ms). */
+const POOL_GROW_START_MS = 1850;
 const textureWarmCache = new Map();
 const whenIdle = (callback) => {
   if (typeof window.requestIdleCallback === 'function') {
@@ -451,7 +457,11 @@ export default function GardenCanvas({
      so the background builds never compete with the first cards. */
   useEffect(() => {
     if (!revealed || poolRadius >= fullRadius) return undefined;
-    return whenIdle(() => setPoolRadius((radius) => radius + 1));
+    const grow = () => setPoolRadius((radius) => radius + 1);
+    if (poolRadius > INITIAL_POOL_RADIUS) return whenIdle(grow);
+    let cancelIdle = null;
+    const timer = window.setTimeout(() => { cancelIdle = whenIdle(grow); }, POOL_GROW_START_MS);
+    return () => { window.clearTimeout(timer); cancelIdle?.(); };
   }, [revealed, poolRadius, fullRadius]);
   useEffect(() => {
     /* Decode artwork for the built pool, plus two rings ahead once the

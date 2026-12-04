@@ -335,19 +335,19 @@ export default function GardenApp() {
   progressFloorRef.current = Math.max(progressFloorRef.current, rawLoadingProgress);
   const actualLoadingProgress = progressFloorRef.current;
   useEffect(() => {
-    const done = actualLoadingProgress >= 100;
-    const ceiling = done ? 100 : 92;
-    if (displayedProgress >= ceiling) return undefined;
+    /* Once the real work is done, jump straight to 100. Counting out the
+       remaining gap step by step held a ready page behind the loader for up
+       to a second, because each step waited on the card builds and the
+       digit morph. */
+    if (actualLoadingProgress >= 100) {
+      if (displayedProgress < 100) setDisplayedProgress(100);
+      return undefined;
+    }
+    if (displayedProgress >= 92) return undefined;
 
-    /* Once the real work is done, close the remaining gap in about eight
-       quick steps (~200 ms). Counting it out one percent at a time added up
-       to 2.4 s of waiting on a page that was already ready. */
-    const delay = done
-      ? 24
-      : displayedProgress < 60 ? 90 : displayedProgress < 85 ? 120 : 160;
-    const step = done ? Math.max(1, Math.ceil((100 - displayedProgress) / 8)) : 1;
+    const delay = displayedProgress < 60 ? 90 : displayedProgress < 85 ? 120 : 160;
     const timer = window.setTimeout(() => {
-      setDisplayedProgress((value) => Math.min(value + step, ceiling));
+      setDisplayedProgress((value) => Math.min(value + 1, 92));
     }, delay);
     return () => window.clearTimeout(timer);
   }, [actualLoadingProgress, displayedProgress]);
