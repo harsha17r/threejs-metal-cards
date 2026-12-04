@@ -122,6 +122,8 @@ const PARAMS = {
    focal plane before the first card settles exactly flat at centre. The short
    delay lets the loader begin fading first without hiding the useful motion. */
 const INTRO = { durationMs: 1240, delayMs: 300, startIndexOffset: 1.08 };
+/* Keys that move the stack, and so should take over from the intro. */
+const INTRO_KEYS = new Set(['ArrowDown', 'ArrowUp', 'j', 'k', 'PageDown', 'PageUp', ' ', 'Home', 'End']);
 
 const GRID_PROGRESS_SNAP = 0.012;
 const MORPH_DURATION_MS = 480;
@@ -182,6 +184,10 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
   const gridEntryIndexRef = useRef(0);
   const introStartRef = useRef(null);
   const introCompleteRef = useRef(false);
+  /* The intro's current offset, and a way to hand it over to the scroll the
+     moment someone takes control. See foldIntro in the render loop. */
+  const introOffsetRef = useRef(0);
+  const foldIntroRef = useRef(() => {});
   /* The render loop is rebuilt whenever the card list or the viewport changes,
      and the intro reel is set up inside it. Without a flag that outlives the
      rebuild, resizing the window replays the whole entrance. It should play
@@ -496,6 +502,10 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
       autoRaf: false,
     });
     lenisRef.current = lenis;
+    /* Dev-only probe for profiling scroll behaviour; stripped from builds. */
+    if (import.meta.env.DEV) {
+      window.__garden = { lenis, builds: (window.__garden?.builds ?? 0) + 1 };
+    }
 
     const setActive = (index) => {
       if (activeRef.current === index) return;
@@ -598,6 +608,7 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
           }
         }
       }
+      introOffsetRef.current = introOffset;
 
       /* ---- the morph driver ---- */
       const targetGrid = !isMobile && viewModeRef.current === 'grid' ? 1 : 0;
@@ -747,6 +758,29 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
     const KEY_SNAP_BASE_MS = 760;
     let keySnapResetTimer = 0;
     const heldKeys = new Set();
+    /* ---- handing the intro over to the user ----
+       The intro rolls the stack back by about one card over ~1.5 s. A wheel
+       or swipe during it used to be summed with that roll, so scrolling
+       forward fought an animation running the other way, and the stack felt
+       held back on every first visit. Now the first input moves the intro's
+       remaining offset into the real scroll position and ends the intro.
+       floatIndex is scroll + offset, so the stack does not move at the
+       hand-over; from then on the user's input is all that drives it. */
+    const foldIntro = () => {
+      if (introCompleteRef.current || !revealedRef.current) return;
+      const offset = introOffsetRef.current;
+      introCompleteRef.current = true;
+      introOffsetRef.current = 0;
+      if (Math.abs(offset) > 0.0001) {
+        lenis.scrollTo(lenis.scroll + offset * sectionH, { immediate: true, force: true });
+      }
+    };
+    foldIntroRef.current = foldIntro;
+    const onIntroInterrupt = (e) => {
+      if (e.type === 'keydown' && !INTRO_KEYS.has(e.key)) return;
+      foldIntro();
+    };
+
     const onKeyDown = (e) => {
       if (viewModeRef.current !== 'list' || !introCompleteRef.current || isMobile || !loop) return;
       if (e.target.closest?.('input, textarea')) return;
@@ -782,6 +816,11 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
     applyLayout();
     frameId = window.requestAnimationFrame(render);
 
+    /* Capture phase, so the fold lands before Lenis reads the same event. */
+    const interruptOptions = { capture: true, passive: true };
+    window.addEventListener('wheel', onIntroInterrupt, interruptOptions);
+    window.addEventListener('touchstart', onIntroInterrupt, interruptOptions);
+    window.addEventListener('keydown', onIntroInterrupt, interruptOptions);
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
@@ -791,6 +830,10 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
       destroyed = true;
       window.cancelAnimationFrame(frameId);
       window.clearTimeout(keySnapResetTimer);
+      window.removeEventListener('wheel', onIntroInterrupt, interruptOptions);
+      window.removeEventListener('touchstart', onIntroInterrupt, interruptOptions);
+      window.removeEventListener('keydown', onIntroInterrupt, interruptOptions);
+      foldIntroRef.current = () => {};
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
@@ -854,7 +897,15 @@ export default function GardenStack({ cards, lensEffects, motionTuning, onCardRe
          handler running — and an exception here would abandon the drag
          mid-gesture with the stack frozen part-way between two cards. */
       try { e.currentTarget.setPointerCapture?.(e.pointerId); } catch { /* pointer already up */ }
-      introCompleteRef.current = true;
+      /* Fold rather than drop the intro, or the stack jumps by whatever
+         offset was left. The drag reads its start from lenis.scroll, so
+         re-base it on the folded position. */
+      if (!introCompleteRef.current) {
+        const before = lenisRef.current?.scroll ?? 0;
+        foldIntroRef.current();
+        introCompleteRef.current = true;
+        d.scroll += (lenisRef.current?.scroll ?? before) - before;
+      }
       keySnapTargetRef.current = null;
     }
     const now = performance.now();

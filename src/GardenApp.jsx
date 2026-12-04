@@ -65,6 +65,22 @@ const GARDEN_LIGHTING_DEFAULTS = Object.freeze({
   floorBounce: 2.2,
 });
 
+/* Module-level on purpose. As an object literal inside GardenApp it was a
+   new object every render, which rebuilt `styled` and handed GardenStack a
+   new cards array. GardenStack's render loop depends on that array, so it
+   tore down and recreated Lenis, which cancels any scroll in flight. Every
+   card reporting ready caused one of those renders, and cards now finish
+   loading after the reveal, so a first-visit scroll kept getting cut off. */
+const GARDEN_CHIP_CONTROLS = Object.freeze({
+  plateColor: '#86878c',
+  plateContrast: 82,
+  plateRoughness: 71,
+  platingLines: 8,
+  surfaceRelief: 0,
+  surfaceGrain: 14,
+  microScratches: 0,
+});
+
 /* Every card rests at this same tilt in the garden, regardless of whatever
    angle it happened to be posed at when it was saved — one shelf, one pose,
    so the cards read as a set rather than each carrying its own leftover
@@ -248,15 +264,7 @@ export default function GardenApp() {
      but the user should experience one continuous timeline. Keep the highest
      target reached so a phase hand-off can never send the number backwards. */
   const progressFloorRef = useRef(0);
-  const chipControls = {
-    plateColor: '#86878c',
-    plateContrast: 82,
-    plateRoughness: 71,
-    platingLines: 8,
-    surfaceRelief: 0,
-    surfaceGrain: 14,
-    microScratches: 0,
-  };
+  const chipControls = GARDEN_CHIP_CONTROLS;
 
   useEffect(() => {
     let active = true;
@@ -370,7 +378,10 @@ export default function GardenApp() {
             }}
             motionTuning={GARDEN_MOTION}
             onCardReady={(id) => setReadyIds((current) => {
-              if (current.has(id)) return current;
+              /* Only the loader reads this, and it only waits on the first
+                 cards. Background cards finishing later must not re-render
+                 the whole app while someone is scrolling. */
+              if (current.has(id) || !initialIds.includes(id)) return current;
               const next = new Set(current);
               next.add(id);
               return next;
