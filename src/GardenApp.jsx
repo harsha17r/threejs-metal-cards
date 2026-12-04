@@ -315,13 +315,17 @@ export default function GardenApp() {
   useEffect(() => {
     setReadyIds(new Set());
   }, [cards]);
-  /* Only the circular live pool is constructed at first paint. Waiting for
-     all catalogue entries would defeat the pool and hold the loader open for
-     cards that are intentionally dormant. */
-  const initialReadyCount = Math.min(styled.length, 3);
+  /* The loader waits for exactly the cards on screen at the reveal: the
+     focused one and its two neighbours. Counting "any three ready" could
+     lift it while the focused card was still bare metal. */
+  const initialIds = useMemo(() => {
+    if (styled.length === 0) return [];
+    const indices = [...new Set([0, 1, styled.length - 1])].filter((i) => i < styled.length);
+    return indices.map((index) => styled[index].id || index);
+  }, [styled]);
   const readyProgress = styled.length === 0
     ? cards === null ? 0 : 1
-    : Math.min(readyIds.size, initialReadyCount) / Math.max(initialReadyCount, 1);
+    : initialIds.filter((id) => readyIds.has(id)).length / Math.max(initialIds.length, 1);
   const rawLoadingProgress = cards === null
     ? Math.min(70, 8 + cardLoadProgress * 62)
     : 70 + Math.round(readyProgress * 30);
@@ -331,14 +335,19 @@ export default function GardenApp() {
   progressFloorRef.current = Math.max(progressFloorRef.current, rawLoadingProgress);
   const actualLoadingProgress = progressFloorRef.current;
   useEffect(() => {
-    const ceiling = actualLoadingProgress >= 100 ? 100 : 92;
+    const done = actualLoadingProgress >= 100;
+    const ceiling = done ? 100 : 92;
     if (displayedProgress >= ceiling) return undefined;
 
-    const delay = actualLoadingProgress >= 100
+    /* Once the real work is done, close the remaining gap in about eight
+       quick steps (~200 ms). Counting it out one percent at a time added up
+       to 2.4 s of waiting on a page that was already ready. */
+    const delay = done
       ? 24
       : displayedProgress < 60 ? 90 : displayedProgress < 85 ? 120 : 160;
+    const step = done ? Math.max(1, Math.ceil((100 - displayedProgress) / 8)) : 1;
     const timer = window.setTimeout(() => {
-      setDisplayedProgress((value) => Math.min(value + 1, ceiling));
+      setDisplayedProgress((value) => Math.min(value + step, ceiling));
     }, delay);
     return () => window.clearTimeout(timer);
   }, [actualLoadingProgress, displayedProgress]);

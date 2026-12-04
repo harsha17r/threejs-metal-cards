@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
 import { createEnvironmentBuilder } from '@engine/environment.js';
@@ -6,16 +6,27 @@ import { MetalCardObject } from './MetalCard.jsx';
 
 const FOV = 30;
 const CAMERA_Z = 9.28;
-/* The gallery is a finite catalogue with an infinite scroll position. Keep
-   every card object alive for the visit so the scroll loop never has to build
-   or dispose a WebGL scene at a boundary. The loading screen covers this
-   one-time preparation; after release, scrolling is transform-only. */
-export const GARDEN_POOL_RADIUS = 99;
+/* The gallery is a finite catalogue with an infinite scroll position. Every
+   card object stays alive for the visit once it is built, so the scroll loop
+   never has to dispose a WebGL scene at a boundary.
+
+   Building all of them before the first paint made the loader wait for every
+   card's artwork (about 7 MB) when only the focused card and its neighbours
+   are on screen. So the loader now covers just the cards within
+   INITIAL_POOL_RADIUS of the focus. After the reveal, the pool grows one ring
+   at a time in idle time until the whole catalogue is built. A card is only
+   visible within 4.5 steps of the focus, so the ring ahead of the user is
+   normally built well before they scroll to it. */
+const INITIAL_POOL_RADIUS = 2;
+const POOL_GROW_DELAY_MS = 120;
 const textureWarmCache = new Map();
-const wrappedDistance = (index, center, length) => {
-  if (length <= 1) return index - center;
-  const linear = index - center;
-  return ((linear + length / 2) % length + length) % length - length / 2;
+const whenIdle = (callback) => {
+  if (typeof window.requestIdleCallback === 'function') {
+    const id = window.requestIdleCallback(callback, { timeout: 400 });
+    return () => window.cancelIdleCallback(id);
+  }
+  const id = window.setTimeout(callback, POOL_GROW_DELAY_MS);
+  return () => window.clearTimeout(id);
 };
 /* The garden is a live catalogue, not a still render. A full-resolution
    scene plus a second optical pass can miss the frame budget on the devices
@@ -210,7 +221,7 @@ function GardenLensPass({ effects }) {
   return null;
 }
 
-function GardenScene({ cards, activeIndex, poolRadius, motionRef, lights, onCardReady }) {
+function GardenScene({ cards, mountedIndices, motionRef, lights, onCardReady }) {
   const { gl, scene, camera, invalidate } = useThree();
   const groups = useRef([]);
   const hoverEnabled = useRef([]);
@@ -221,8 +232,8 @@ function GardenScene({ cards, activeIndex, poolRadius, motionRef, lights, onCard
   const exposure = cards[0]?.config?.camera?.exposure ?? 100;
   const liveCards = useMemo(() => cards
     .map((entry, index) => ({ entry, index }))
-    .filter(({ index }) => Math.abs(wrappedDistance(index, activeIndex, cards.length)) <= poolRadius),
-  [cards, activeIndex, poolRadius]);
+    .filter(({ index }) => mountedIndices.has(index)),
+  [cards, mountedIndices]);
 
   useEffect(() => {
     motionRef.current.invalidate = invalidate;
@@ -406,33 +417,64 @@ function GardenScene({ cards, activeIndex, poolRadius, motionRef, lights, onCard
   );
 }
 
+function indicesWithin(radius, center, length) {
+  const indices = [];
+  const reach = Math.min(radius, Math.floor(length / 2));
+  for (let offset = -reach; offset <= reach; offset += 1) {
+    indices.push(((center + offset) % length + length) % length);
+  }
+  return indices;
+}
+
 export default function GardenCanvas({
-  cards, activeIndex, motionRef, lights, lensEffects, motionTuning, onCardReady,
+  cards, activeIndex, revealed = true, motionRef, lights, lensEffects, motionTuning, onCardReady,
 }) {
   motionRef.current.tuning = motionTuning ?? GARDEN_MOTION_DEFAULTS;
   const hostRef = useRef(null);
-  /* Build the entire scroll buffer while the loading screen is covering the
-     canvas. Creating a new card during a wheel gesture is what produced the
-     last one-frame hitch; the pool stays constant for the whole visit. */
-  const poolRadius = GARDEN_POOL_RADIUS;
+  const fullRadius = Math.ceil(cards.length / 2);
+  const [poolRadius, setPoolRadius] = useState(INITIAL_POOL_RADIUS);
+  /* Indices only ever join this set. Disposing and rebuilding a card during a
+     wheel gesture is what produced the old one-frame hitch, so a built card
+     stays built for the visit. */
+  const [mountedIndices, setMountedIndices] = useState(
+    () => new Set(indicesWithin(INITIAL_POOL_RADIUS, activeIndex, cards.length)),
+  );
   useEffect(() => {
-    /* Decode the catalogue while the loading screen is covering the canvas.
-       This keeps image decoding out of the scroll gesture as well as keeping
-       card objects stable for the full visit. */
-    const warmRadius = Math.min(cards.length, GARDEN_POOL_RADIUS + 2);
+    setMountedIndices((current) => {
+      const missing = indicesWithin(poolRadius, activeIndex, cards.length)
+        .filter((index) => !current.has(index));
+      if (missing.length === 0) return current;
+      return new Set([...current, ...missing]);
+    });
+  }, [activeIndex, poolRadius, cards.length]);
+  /* Grow the pool one ring per idle slot, only after the loader has lifted,
+     so the background builds never compete with the first cards. */
+  useEffect(() => {
+    if (!revealed || poolRadius >= fullRadius) return undefined;
+    return whenIdle(() => setPoolRadius((radius) => radius + 1));
+  }, [revealed, poolRadius, fullRadius]);
+  useEffect(() => {
+    /* Decode artwork for the built pool, plus two rings ahead once the
+       loader has lifted, so image decoding stays out of the scroll gesture.
+       Before the reveal nothing extra is fetched: the first cards get the
+       whole connection. */
+    const warmRadius = Math.min(cards.length, poolRadius + (revealed ? 2 : 0));
     for (let offset = -warmRadius; offset <= warmRadius; offset += 1) {
       const index = ((activeIndex + offset) % cards.length + cards.length) % cards.length;
       const artwork = cards[index]?.config?.artwork;
       for (const source of [artwork?.image, artwork?.depthMap]) {
         if (!source || textureWarmCache.has(source)) continue;
         const image = new Image();
+        /* Must match loadImage() in engine/depth.js. A different CORS mode
+           is a different cache entry, so the card fetched every image twice. */
+        image.crossOrigin = 'anonymous';
         image.decoding = 'async';
         image.src = source;
         textureWarmCache.set(source, image);
         image.decode?.().catch(() => {});
       }
     }
-  }, [activeIndex, cards]);
+  }, [activeIndex, cards, poolRadius, revealed]);
   const updatePointer = (event) => {
     const rect = hostRef.current?.getBoundingClientRect();
     if (!rect) return;
@@ -505,8 +547,7 @@ export default function GardenCanvas({
       >
         <GardenScene
           cards={cards}
-          activeIndex={activeIndex}
-          poolRadius={poolRadius}
+          mountedIndices={mountedIndices}
           motionRef={motionRef}
           lights={lights}
           onCardReady={onCardReady}

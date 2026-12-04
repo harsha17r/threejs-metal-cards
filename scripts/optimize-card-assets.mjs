@@ -8,7 +8,7 @@ const outputDir = join(root, 'public', 'card-assets');
 mkdirSync(outputDir, { recursive: true });
 
 const fields = [
-  { key: 'image', suffix: 'art', quality: '88' },
+  { key: 'image', suffix: 'art', quality: '82' },
   { key: 'depthMap', suffix: 'depth', quality: '92' },
 ];
 
@@ -26,9 +26,11 @@ for (const filename of readdirSync(cardsDir).filter((name) => name.endsWith('.js
     const outputName = `${id}-${field.suffix}.webp`;
     const outputPath = join(outputDir, outputName);
     writeFileSync(temporaryPng, Buffer.from(encoded, 'base64'));
+    /* 1024 matches TEX_W in engine/depth.js: the card draws every image into
+       a 1024-wide canvas, so any extra width is downloaded and thrown away. */
     execFileSync('cwebp', [
       '-quiet', '-mt', '-m', '6', '-q', field.quality,
-      '-resize', '1280', '0', temporaryPng, '-o', outputPath,
+      '-resize', '1024', '0', temporaryPng, '-o', outputPath,
     ]);
     rmSync(temporaryPng);
     card.artwork[field.key] = `/card-assets/${outputName}`;
