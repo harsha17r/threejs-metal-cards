@@ -13,27 +13,49 @@ const CAMERA_Z = 9.28;
    Building all of them before the first paint made the loader wait for every
    card's artwork (about 7 MB) when only the focused card and its neighbours
    are on screen. So the loader now covers just the cards within
-   INITIAL_POOL_RADIUS of the focus. After the reveal, the pool grows one ring
-   at a time in idle time until the whole catalogue is built. A card is only
-   visible within 4.5 steps of the focus, so the ring ahead of the user is
-   normally built well before they scroll to it. */
+   INITIAL_POOL_RADIUS of the focus. The rest are built after the reveal, one
+   card at a time, nearest first.
+
+   A card build blocks the main thread (about 50 ms on a laptop, several
+   times that on a phone), and any frame drawn during it is dropped. So a
+   background build only runs while the stack is standing still: no scroll,
+   drag, hover settle or intro frame for STILL_FOR_MS. A dropped frame while
+   nothing is moving is invisible. Building on a timer instead made the
+   stack crawl at ~7 fps for a second or two right after the intro. */
 const INITIAL_POOL_RADIUS = 2;
-const POOL_GROW_DELAY_MS = 120;
-/* Each card build blocks the main thread for ~120 ms. Building right at the
-   reveal stretched the loader's 0.28 s fade to about a second and stuttered
-   the intro reel, so the first ring waits until both have played: the
-   loader fade (280 ms) plus the intro's delay and duration in
-   GardenStack.jsx (300 + 1240 ms). */
-const POOL_GROW_START_MS = 1850;
+const BUILD_START_MS = 1850;   // loader fade (280) + intro delay and reel (300 + 1240)
+const STILL_FOR_MS = 200;
+const BUILD_RETRY_MS = 100;
+/* requestIdleCallback alone can be put off for seconds while the stack's
+   rAF loop keeps the page busy; the stillness check is the real guard. */
+const IDLE_TIMEOUT_MS = 500;
 const textureWarmCache = new Map();
+const wrappedDistance = (index, center, length) => {
+  if (length <= 1) return index - center;
+  const linear = index - center;
+  return ((linear + length / 2) % length + length) % length - length / 2;
+};
 const whenIdle = (callback) => {
   if (typeof window.requestIdleCallback === 'function') {
-    const id = window.requestIdleCallback(callback, { timeout: 400 });
+    const id = window.requestIdleCallback(callback, { timeout: IDLE_TIMEOUT_MS });
     return () => window.cancelIdleCallback(id);
   }
-  const id = window.setTimeout(callback, POOL_GROW_DELAY_MS);
+  const id = window.setTimeout(callback, BUILD_RETRY_MS);
   return () => window.clearTimeout(id);
 };
+/* Hands every texture a freshly built card owns to the GPU now, while the
+   stack is still, instead of on the frame the card first scrolls into view. */
+function uploadTextures(gl, group) {
+  group?.traverse((object) => {
+    const materials = Array.isArray(object.material) ? object.material : [object.material];
+    for (const material of materials) {
+      if (!material) continue;
+      for (const value of Object.values(material)) {
+        if (value?.isTexture) gl.initTexture(value);
+      }
+    }
+  });
+}
 /* The garden is a live catalogue, not a still render. A full-resolution
    scene plus a second optical pass can miss the frame budget on the devices
    most likely to visit the deployed page. Keep one crisp desktop tier and a
@@ -272,6 +294,9 @@ function GardenScene({ cards, mountedIndices, motionRef, lights, onCardReady }) 
 
   useFrame((_, delta) => {
     const motion = motionRef.current;
+    /* Frameloop is "demand", so a frame only runs when something moves.
+       The background builder reads this to wait for stillness. */
+    motion.lastFrameAt = performance.now();
     const tuning = motion.tuning ?? GARDEN_MOTION_DEFAULTS;
     // Track the cursor promptly, but use a softer release when it leaves the
     // card so the rotation settles back to neutral instead of snapping.
@@ -416,7 +441,10 @@ function GardenScene({ cards, mountedIndices, motionRef, lights, onCardReady }) 
             x: entry.config.view?.rotX ?? 0,
             y: entry.config.view?.rotY ?? 0,
           } })}
-          onReady={() => onCardReady?.(entry.id || index)}
+          onReady={() => {
+            whenIdle(() => uploadTextures(gl, groups.current[index]));
+            onCardReady?.(entry.id || index);
+          }}
         />
       ))}
     </>
@@ -437,40 +465,64 @@ export default function GardenCanvas({
 }) {
   motionRef.current.tuning = motionTuning ?? GARDEN_MOTION_DEFAULTS;
   const hostRef = useRef(null);
-  const fullRadius = Math.ceil(cards.length / 2);
-  const [poolRadius, setPoolRadius] = useState(INITIAL_POOL_RADIUS);
   /* Indices only ever join this set. Disposing and rebuilding a card during a
      wheel gesture is what produced the old one-frame hitch, so a built card
      stays built for the visit. */
   const [mountedIndices, setMountedIndices] = useState(
     () => new Set(indicesWithin(INITIAL_POOL_RADIUS, activeIndex, cards.length)),
   );
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+  /* The focused card and its near neighbours must exist whatever else is
+     going on, so a fast scroll past the background builder still lands on
+     real cards. */
   useEffect(() => {
     setMountedIndices((current) => {
-      const missing = indicesWithin(poolRadius, activeIndex, cards.length)
+      const missing = indicesWithin(INITIAL_POOL_RADIUS, activeIndex, cards.length)
         .filter((index) => !current.has(index));
       if (missing.length === 0) return current;
       return new Set([...current, ...missing]);
     });
-  }, [activeIndex, poolRadius, cards.length]);
-  /* Grow the pool one ring per idle slot, only after the loader has lifted,
-     so the background builds never compete with the first cards. */
+  }, [activeIndex, cards.length]);
+  /* Nearest unbuilt cards first, so the next build is always the one the
+     user is most likely to scroll to. */
+  const unbuilt = useMemo(() => cards
+    .map((_, index) => index)
+    .filter((index) => !mountedIndices.has(index))
+    .sort((a, b) => Math.abs(wrappedDistance(a, activeIndex, cards.length))
+      - Math.abs(wrappedDistance(b, activeIndex, cards.length))),
+  [cards, mountedIndices, activeIndex]);
+  const [buildingStarted, setBuildingStarted] = useState(false);
   useEffect(() => {
-    if (!revealed || poolRadius >= fullRadius) return undefined;
-    const grow = () => setPoolRadius((radius) => radius + 1);
-    if (poolRadius > INITIAL_POOL_RADIUS) return whenIdle(grow);
-    let cancelIdle = null;
-    const timer = window.setTimeout(() => { cancelIdle = whenIdle(grow); }, POOL_GROW_START_MS);
-    return () => { window.clearTimeout(timer); cancelIdle?.(); };
-  }, [revealed, poolRadius, fullRadius]);
+    if (!revealed || buildingStarted) return undefined;
+    const timer = window.setTimeout(() => setBuildingStarted(true), BUILD_START_MS);
+    return () => window.clearTimeout(timer);
+  }, [revealed, buildingStarted]);
+  /* One card per still moment. If the stack moved recently, try again
+     shortly; the effect re-runs after each build and picks the next one. */
   useEffect(() => {
-    /* Decode artwork for the built pool, plus two rings ahead once the
-       loader has lifted, so image decoding stays out of the scroll gesture.
-       Before the reveal nothing extra is fetched: the first cards get the
-       whole connection. */
-    const warmRadius = Math.min(cards.length, poolRadius + (revealed ? 2 : 0));
-    for (let offset = -warmRadius; offset <= warmRadius; offset += 1) {
-      const index = ((activeIndex + offset) % cards.length + cards.length) % cards.length;
+    if (!buildingStarted || unbuilt.length === 0) return undefined;
+    let cancel = null;
+    const attempt = () => {
+      const lastFrameAt = motionRef.current.lastFrameAt ?? 0;
+      if (performance.now() - lastFrameAt < STILL_FOR_MS) {
+        const timer = window.setTimeout(() => { cancel = whenIdle(attempt); }, BUILD_RETRY_MS);
+        cancel = () => window.clearTimeout(timer);
+        return;
+      }
+      const next = unbuilt[0];
+      setMountedIndices((current) => (current.has(next) ? current : new Set([...current, next])));
+    };
+    cancel = whenIdle(attempt);
+    return () => cancel?.();
+  }, [buildingStarted, unbuilt, motionRef]);
+  useEffect(() => {
+    /* Decode artwork for the built cards, plus the next few in build order
+       once the loader has lifted, so a build never waits on the network and
+       image decoding stays out of the scroll gesture. Before the reveal
+       nothing extra is fetched: the first cards get the whole connection. */
+    const toWarm = [...mountedIndices, ...(revealed ? unbuilt.slice(0, 4) : [])];
+    for (const index of toWarm) {
       const artwork = cards[index]?.config?.artwork;
       for (const source of [artwork?.image, artwork?.depthMap]) {
         if (!source || textureWarmCache.has(source)) continue;
@@ -484,7 +536,7 @@ export default function GardenCanvas({
         image.decode?.().catch(() => {});
       }
     }
-  }, [activeIndex, cards, poolRadius, revealed]);
+  }, [cards, mountedIndices, unbuilt, revealed]);
   const updatePointer = (event) => {
     const rect = hostRef.current?.getBoundingClientRect();
     if (!rect) return;

@@ -198,9 +198,42 @@ function makeTex(data, w, h, srgb) {
   return t;
 }
 
+/* The pixel pass below costs 30-40 ms, and a gallery builds the same plate
+   for every card. Cache the finished pixel buffers by their inputs. Each
+   caller still gets its own textures, so it can dispose them as before; only
+   the read-only pixel arrays are shared. A few entries is plenty: the
+   playground rebuilds on slider drags, and stale plates should not pile up. */
+const PLATE_CACHE_LIMIT = 4;
+const plateCache = new Map();
+
+function platesFrom(pixels) {
+  return {
+    colorMap: makeTex(pixels.colour, PLATE_W, PLATE_H, true),
+    roughnessMap: makeTex(pixels.rough, PLATE_W, PLATE_H, false),
+    normalMap: makeTex(pixels.normal, PLATE_W, PLATE_H, false),
+  };
+}
+
 /* Builds all three maps in one pass over the buffer. Returns textures the
    caller owns. */
-export function buildChipPlate({
+export function buildChipPlate(params = {}) {
+  const key = JSON.stringify([
+    params.strokeWidth, params.strokeColor, params.stampRound, params.plating,
+    params.platingAngle, params.scratch, params.scratchAngle, params.grain,
+    params.micro, params.padVar, params.edgeWear,
+  ]);
+  let pixels = plateCache.get(key);
+  if (pixels) {
+    plateCache.delete(key);
+  } else {
+    pixels = computePlatePixels(params);
+  }
+  plateCache.set(key, pixels);
+  if (plateCache.size > PLATE_CACHE_LIMIT) plateCache.delete(plateCache.keys().next().value);
+  return platesFrom(pixels);
+}
+
+function computePlatePixels({
   strokeWidth = 0,    // how thick the contact lines are drawn
   strokeColor = '#2b2926', // the lines' own colour — flat ink, not a groove
   stampRound = 0,     // radius on every stamped edge
@@ -357,9 +390,5 @@ export function buildChipPlate({
     }
   }
 
-  return {
-    colorMap: makeTex(colour, W, H, true),
-    roughnessMap: makeTex(rough, W, H, false),
-    normalMap: makeTex(normal, W, H, false),
-  };
+  return { colour, rough, normal };
 }
