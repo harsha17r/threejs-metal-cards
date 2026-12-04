@@ -19,6 +19,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import GardenStack, { FRAME_HEADROOM } from './GardenStack.jsx';
 import PulsatingLoader from './components/ui/pulsating-loader.jsx';
 import { loadCards } from './library.js';
+import { loaderRevealStyle } from './loaderDelay.js';
 import { DEFAULT_RIG } from '@engine/config.js';
 
 /* How much closer the garden stands than the playground does.
@@ -239,6 +240,8 @@ function Empty() {
 }
 
 function LoadingScreen({ progress }) {
+  /* Read once at mount: the delay is measured from navigation start. */
+  const [revealStyle] = useState(loaderRevealStyle);
   return (
     <motion.div
       className="garden-loading"
@@ -249,7 +252,10 @@ function LoadingScreen({ progress }) {
       exit={{ opacity: 0 }}
       transition={{ duration: 0.28, ease: [0.19, 1, 0.22, 1] }}
     >
-      <PulsatingLoader progress={progress} />
+      {/* The dark cover shows at once; the wave and percentage wait. */}
+      <div className="garden-loading__content" style={revealStyle}>
+        <PulsatingLoader progress={progress} />
+      </div>
     </motion.div>
   );
 }

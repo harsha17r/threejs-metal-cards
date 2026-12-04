@@ -21,6 +21,21 @@
   background: var(--bg);
 }
 
+/* Hidden until the load has taken LOADER_DELAY_MS (src/loaderDelay.js sets
+   the delay inline). A fast load shows only the dark cover, then the cards. */
+.garden-loading__content {
+  opacity: 0;
+  animation: garden-loading-reveal 240ms ease-out forwards;
+}
+
+@keyframes garden-loading-reveal {
+  to { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .garden-loading__content { animation-duration: 0s; }
+}
+
 /* The showcase stays hidden until it has measured the real viewport, so the
    1280px default never flashes and snaps to a phone's width mid-intro. */
 .garden-mount-gate { opacity: 0; }
